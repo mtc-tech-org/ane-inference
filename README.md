@@ -194,15 +194,23 @@ Performance varies by model size and hardware:
 
 ```
 ane-inference/
-├── include/
+├── .github/                # GitHub configuration
+│   ├── workflows/          # CI/CD pipelines
+│   └── ISSUE_TEMPLATE/     # Issue templates
+├── include/                # Header files
 │   ├── model_config.h      # Dynamic model configuration
 │   ├── model_io.h          # Model loading and I/O utilities
 │   ├── ane_compiler.h      # ANE kernel compilation
 │   └── ane_runtime.h       # ANE API wrapper
 ├── src/
 │   └── main.m              # Inference engine entry point
-├── .mise.toml              # Mise configuration
-└── README.md
+├── .mise.toml              # Mise task configuration
+├── CHANGELOG.md            # Version history
+├── CONTRIBUTING.md         # Development guide
+├── LICENSE                 # MIT License
+├── MODELS.md               # Model guide
+├── README.md               # This file
+└── USE_CASES.md            # Use case analysis
 ```
 
 ## Model Format

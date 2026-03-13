@@ -11,7 +11,9 @@ inference
 
 # Models and data
 *.bin
-!Makefile
+
+# Release artifacts
+*.tar.gz
 
 # IDE
 .vscode/
