@@ -56,6 +56,22 @@ strip ane_inference
 """
 
 [tasks.test]
+description = "Build and run unit tests"
+run = """
+xcrun clang -g -O2 -Wall \
+  -Iinclude \
+  -framework Foundation \
+  -framework IOSurface \
+  -framework CoreML \
+  -framework Accelerate \
+  -ldl -lobjc \
+  -o test_kv_cache \
+  tests/test_kv_cache.m
+./test_kv_cache
+rm -f test_kv_cache
+"""
+
+[tasks.test-model]
 description = "Run inference with test model"
 depends = ["build"]
 run = "./ane_inference --model stories110M.bin --tokens 10"

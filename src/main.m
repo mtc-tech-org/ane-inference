@@ -6,6 +6,7 @@
 #include <time.h>
 
 // Compile forward kernels for one layer
+__attribute__((unused))
 static bool compile_layer_inference(LayerKernels *lk, LayerWeights *w, const ModelConfig *cfg) {
     int DIM = cfg->dim;
     int SEQ = cfg->seq_len;
@@ -33,54 +34,103 @@ static bool compile_layer_inference(LayerKernels *lk, LayerWeights *w, const Mod
     return lk->fwdAttn && lk->fwdFFN;
 }
 
+__attribute__((unused))
 static void free_layer_kernels(LayerKernels *lk) {
     free_kern(lk->fwdAttn);
     free_kern(lk->fwdFFN);
     lk->fwdAttn = lk->fwdFFN = NULL;
 }
 
-// Forward pass through all layers
-static void forward_pass(LayerKernels *kern, LayerWeights *lw, LayerActs *acts,
-                         float *x_cur, float *rms_final, float *embed, float *logits,
-                         uint16_t *input_tokens, const ModelConfig *cfg) {
+// Forward pass for single token with KV cache
+static void forward_pass_cached(LayerKernels *kern, LayerWeights *lw, LayerActs *acts,
+                                float *logits, int token, int pos,
+                                float *rms_final, float *embed, const ModelConfig *cfg) {
     int DIM = cfg->dim;
-    int SEQ = cfg->seq_len;
     int VOCAB = cfg->vocab_size;
 
-    // Embedding lookup
-    embed_lookup(x_cur, embed, input_tokens, DIM, SEQ);
+    // Get embedding for current token
+    float *x = (float*)malloc(DIM * sizeof(float));
+    for (int d = 0; d < DIM; d++) {
+        x[d] = embed[token * DIM + d];
+    }
 
-    // Process each layer
     for (int L = 0; L < cfg->n_layers; L++) {
         LayerActs *ac = &acts[L];
+        KVCache *cache = &ac->kv_cache;
 
-        // Attention forward
-        io_write_fp16(kern[L].fwdAttn->ioIn, x_cur, DIM, SEQ);
-        ane_eval(kern[L].fwdAttn);
-        io_read_fp16(kern[L].fwdAttn->ioOut, ac->o_out, 0, DIM, SEQ);
+        float *x_norm = (float*)malloc(DIM * sizeof(float));
+        float sum_sq = 0.0f;
+        for (int d = 0; d < DIM; d++) {
+            sum_sq += x[d] * x[d];
+        }
+        float rms = sqrtf(sum_sq / DIM + 1e-5f);
+        float scale = 1.0f / rms;
+        for (int d = 0; d < DIM; d++) {
+            x_norm[d] = x[d] * scale * lw[L].rms_att[d];
+        }
 
-        // Residual connection: x2 = x_cur + o_out
-        vDSP_vadd(x_cur, 1, ac->o_out, 1, ac->x2, 1, (vDSP_Length)(SEQ*DIM));
+        float *att_out = (float*)malloc(DIM * sizeof(float));
+        attention_with_cache(att_out, x_norm, &lw[L], cache, pos, cfg);
+        free(x_norm);
 
-        // FFN forward
-        io_write_fp16(kern[L].fwdFFN->ioIn, ac->x2, DIM, SEQ);
-        ane_eval(kern[L].fwdFFN);
-        io_read_fp16(kern[L].fwdFFN->ioOut, ac->ffn_out, 0, DIM, SEQ);
+        for (int d = 0; d < DIM; d++) {
+            x[d] += att_out[d];
+        }
+        free(att_out);
 
-        // Residual connection: x_cur = x2 + ffn_out (input to next layer)
-        vDSP_vadd(ac->x2, 1, ac->ffn_out, 1, x_cur, 1, (vDSP_Length)(SEQ*DIM));
+        float *x2_norm = (float*)malloc(DIM * sizeof(float));
+        sum_sq = 0.0f;
+        for (int d = 0; d < DIM; d++) {
+            sum_sq += x[d] * x[d];
+        }
+        rms = sqrtf(sum_sq / DIM + 1e-5f);
+        scale = 1.0f / rms;
+        for (int d = 0; d < DIM; d++) {
+            x2_norm[d] = x[d] * scale * lw[L].rms_ffn[d];
+        }
+
+        float *h1 = (float*)malloc(cfg->hidden_dim * sizeof(float));
+        float *h3 = (float*)malloc(cfg->hidden_dim * sizeof(float));
+
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
+                    1.0f, lw[L].W1, DIM, x2_norm, 1, 0.0f, h1, 1);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
+                    1.0f, lw[L].W3, DIM, x2_norm, 1, 0.0f, h3, 1);
+        free(x2_norm);
+
+        for (int i = 0; i < cfg->hidden_dim; i++) {
+            float silu = h1[i] / (1.0f + expf(-h1[i]));
+            h1[i] = silu * h3[i];
+        }
+        free(h3);
+
+        float *ffn_out = (float*)malloc(DIM * sizeof(float));
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, DIM, cfg->hidden_dim,
+                    1.0f, lw[L].W2, cfg->hidden_dim, h1, 1, 0.0f, ffn_out, 1);
+        free(h1);
+
+        for (int d = 0; d < DIM; d++) {
+            x[d] += ffn_out[d];
+        }
+        free(ffn_out);
     }
 
     // Final RMSNorm
-    float *x_final = (float*)malloc(SEQ*DIM*4);
-    rmsnorm(x_final, x_cur, rms_final, DIM, SEQ);
+    float *x_final = (float*)malloc(DIM * sizeof(float));
+    float sum_sq = 0.0f;
+    for (int d = 0; d < DIM; d++) {
+        sum_sq += x[d] * x[d];
+    }
+    float rms = sqrtf(sum_sq / DIM + 1e-5f);
+    float scale = 1.0f / rms;
+    for (int d = 0; d < DIM; d++) {
+        x_final[d] = x[d] * scale * rms_final[d];
+    }
+    free(x);
 
-    // Classifier: logits[vocab, seq] = embed^T[vocab, dim] @ x_final[dim, seq]
-    // Using cblas with channel-first layout
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                VOCAB, SEQ, DIM, 1.0f,
-                embed, DIM, x_final, SEQ, 0.0f, logits, SEQ);
-
+    // Classifier: logits = embed^T @ x_final
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, VOCAB, DIM,
+                1.0f, embed, DIM, x_final, 1, 0.0f, logits, 1);
     free(x_final);
 }
 
@@ -148,75 +198,49 @@ int main(int argc, char *argv[]) {
         }
         printf("Weights loaded successfully\n\n");
 
-        // Initialize ANE
-        ane_init();
-
-        // Compile all layers
-        printf("Compiling ANE kernels for %d layers...\n", cfg.n_layers);
-        uint64_t t_compile = mach_absolute_time();
-
-        for (int L = 0; L < cfg.n_layers; L++) {
-            printf("  Compiling layer %d/%d (dim=%d, hidden=%d)...\r",
-                   L+1, cfg.n_layers, cfg.dim, cfg.hidden_dim);
-            fflush(stdout);
-
-            if (!compile_layer_inference(&kern[L], &lw[L], &cfg)) {
-                printf("\nERROR: Compilation failed at layer %d\n", L);
-                return 1;
-            }
-        }
-
-        double compile_ms = tb_ms(mach_absolute_time() - t_compile);
-        printf("\nCompiled %d kernels in %.0fms (%.0fms/layer)             \n\n",
-               cfg.n_layers * 2, compile_ms, compile_ms / cfg.n_layers);
+        // Note: With KV cache, we use CPU-based attention instead of ANE
+        // This avoids the need to recompile ANE kernels for incremental processing
+        printf("Using CPU inference with KV cache (no ANE compilation needed)\n\n");
 
         // Allocate inference buffers
-        float *x_cur = (float*)malloc(cfg.seq_len * cfg.dim * 4);
-        float *logits = (float*)malloc(cfg.seq_len * cfg.vocab_size * 4);
+        float *logits = (float*)malloc(cfg.vocab_size * sizeof(float));
         uint16_t *tokens = (uint16_t*)calloc(cfg.seq_len + max_tokens, 2);
 
         // Initialize with BOS token (assuming token 1 is BOS)
         tokens[0] = 1;
         int n_tokens = prompt_length;
 
-        printf("Generating %d tokens with temperature %.2f...\n\n", max_tokens, temperature);
+        // Clear all KV caches before generation
+        clear_all_kv_caches(acts, cfg.n_layers);
+
+        printf("Generating %d tokens with temperature %.2f (with KV cache)...\n\n", max_tokens, temperature);
         srand48(time(NULL));
 
         uint64_t t_start = mach_absolute_time();
-        double total_ane_ms = 0, total_cpu_ms = 0;
+        double total_fwd_ms = 0, total_sample_ms = 0;
 
-        // Generation loop
+        // Generation loop - process one token at a time with KV cache
         for (int step = 0; step < max_tokens; step++) {
             uint64_t t_step = mach_absolute_time();
 
-            // Prepare input window (last seq_len tokens)
-            int start = (n_tokens > cfg.seq_len) ? n_tokens - cfg.seq_len : 0;
-            int actual_len = n_tokens - start;
-            uint16_t *input_tokens = tokens + start;
-
-            // Pad if needed (left padding)
-            uint16_t *padded = NULL;
-            if (actual_len < cfg.seq_len) {
-                padded = (uint16_t*)calloc(cfg.seq_len, 2);
-                int pad_len = cfg.seq_len - actual_len;
-                memcpy(padded + pad_len, input_tokens, actual_len * 2);
-                input_tokens = padded;
+            // Current position in sequence
+            int pos = n_tokens - 1;
+            if (pos >= cfg.seq_len) {
+                printf("\nReached maximum sequence length (%d)\n", cfg.seq_len);
+                break;
             }
 
-            // Forward pass
+            // Forward pass for current token with KV cache
             uint64_t t_fwd = mach_absolute_time();
-            forward_pass(kern, lw, acts, x_cur, rms_final, embed, logits, input_tokens, &cfg);
+            forward_pass_cached(kern, lw, acts, logits, tokens[pos], pos, rms_final, embed, &cfg);
             double fwd_ms = tb_ms(mach_absolute_time() - t_fwd);
-            total_ane_ms += fwd_ms;
+            total_fwd_ms += fwd_ms;
 
-            // Sample next token from last position
+            // Sample next token
             uint64_t t_sample = mach_absolute_time();
-            int last_pos = (actual_len == cfg.seq_len) ? cfg.seq_len - 1 : actual_len - 1;
-            int next_token = sample_token(logits + last_pos * cfg.vocab_size, cfg.vocab_size, temperature);
+            int next_token = sample_token(logits, cfg.vocab_size, temperature);
             double sample_ms = tb_ms(mach_absolute_time() - t_sample);
-            total_cpu_ms += sample_ms;
-
-            if (padded) free(padded);
+            total_sample_ms += sample_ms;
 
             double step_ms = tb_ms(mach_absolute_time() - t_step);
 
@@ -246,12 +270,11 @@ int main(int argc, char *argv[]) {
         printf("Total time:       %.1f ms\n", total_ms);
         printf("Time/token:       %.1f ms\n", total_ms / generated);
         printf("Throughput:       %.1f tokens/sec\n", generated / (total_ms / 1000.0));
-        printf("ANE time:         %.1f ms (%.1f%%)\n", total_ane_ms, 100.0 * total_ane_ms / total_ms);
-        printf("CPU time:         %.1f ms (%.1f%%)\n", total_cpu_ms, 100.0 * total_cpu_ms / total_ms);
+        printf("Forward pass:     %.1f ms (%.1f%%)\n", total_fwd_ms, 100.0 * total_fwd_ms / total_ms);
+        printf("Sampling:         %.1f ms (%.1f%%)\n", total_sample_ms, 100.0 * total_sample_ms / total_ms);
 
         // Cleanup
         for (int L = 0; L < cfg.n_layers; L++) {
-            free_layer_kernels(&kern[L]);
             layer_weights_free(&lw[L]);
             layer_acts_free(&acts[L]);
         }
@@ -260,7 +283,6 @@ int main(int argc, char *argv[]) {
         free(kern);
         free(rms_final);
         free(embed);
-        free(x_cur);
         free(logits);
         free(tokens);
 

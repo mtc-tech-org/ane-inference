@@ -323,6 +323,7 @@ static Kern *compile_kern_mil_w(NSString *mil, NSDictionary *weights, size_t in_
 }
 
 // Evaluate ANE kernel
+__attribute__((unused))
 static bool ane_eval(Kern *k) {
     NSError *e = nil;
     id mdl = (__bridge id)k->model;
