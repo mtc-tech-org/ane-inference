@@ -54,12 +54,10 @@ static void forward_pass_cached(LayerKernels *kern, LayerWeights *lw, LayerActs 
         x[d] = embed[token * DIM + d];
     }
 
-    // Process each layer
     for (int L = 0; L < cfg->n_layers; L++) {
         LayerActs *ac = &acts[L];
         KVCache *cache = &ac->kv_cache;
 
-        // RMSNorm before attention
         float *x_norm = (float*)malloc(DIM * sizeof(float));
         float sum_sq = 0.0f;
         for (int d = 0; d < DIM; d++) {
@@ -71,18 +69,15 @@ static void forward_pass_cached(LayerKernels *kern, LayerWeights *lw, LayerActs 
             x_norm[d] = x[d] * scale * lw[L].rms_att[d];
         }
 
-        // Attention with KV cache
         float *att_out = (float*)malloc(DIM * sizeof(float));
         attention_with_cache(att_out, x_norm, &lw[L], cache, pos, cfg);
         free(x_norm);
 
-        // Residual connection
         for (int d = 0; d < DIM; d++) {
             x[d] += att_out[d];
         }
         free(att_out);
 
-        // RMSNorm before FFN
         float *x2_norm = (float*)malloc(DIM * sizeof(float));
         sum_sq = 0.0f;
         for (int d = 0; d < DIM; d++) {
@@ -94,38 +89,30 @@ static void forward_pass_cached(LayerKernels *kern, LayerWeights *lw, LayerActs 
             x2_norm[d] = x[d] * scale * lw[L].rms_ffn[d];
         }
 
-        // FFN: SwiGLU
         float *h1 = (float*)malloc(cfg->hidden_dim * sizeof(float));
         float *h3 = (float*)malloc(cfg->hidden_dim * sizeof(float));
 
-        // W1 and W3 projections
         cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
                     1.0f, lw[L].W1, DIM, x2_norm, 1, 0.0f, h1, 1);
         cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
                     1.0f, lw[L].W3, DIM, x2_norm, 1, 0.0f, h3, 1);
         free(x2_norm);
 
-        // SwiGLU: h1 = silu(h1) * h3
         for (int i = 0; i < cfg->hidden_dim; i++) {
-            float silu = h1[i] / (1.0f + expf(-h1[i]));  // silu(x) = x / (1 + exp(-x))
+            float silu = h1[i] / (1.0f + expf(-h1[i]));
             h1[i] = silu * h3[i];
         }
         free(h3);
 
-        // W2 projection
         float *ffn_out = (float*)malloc(DIM * sizeof(float));
         cblas_sgemv(CblasRowMajor, CblasNoTrans, DIM, cfg->hidden_dim,
                     1.0f, lw[L].W2, cfg->hidden_dim, h1, 1, 0.0f, ffn_out, 1);
         free(h1);
 
-        // Residual connection
         for (int d = 0; d < DIM; d++) {
             x[d] += ffn_out[d];
         }
         free(ffn_out);
-
-        // Update cache position
-        cache->cache_pos = pos + 1;
     }
 
     // Final RMSNorm

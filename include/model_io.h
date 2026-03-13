@@ -130,7 +130,8 @@ static void apply_rope(float *q, float *k, int pos, int dim, int head_dim, int n
     for (int h = 0; h < n_heads; h++) {
         for (int i = 0; i < head_dim; i += 2) {
             int head_offset = h * head_dim;
-            float freq = 1.0f / powf(10000.0f, (float)i / (float)head_dim);
+            // Fixed: Use (2*i)/head_dim for correct frequency calculation
+            float freq = 1.0f / powf(10000.0f, (float)(2 * i) / (float)head_dim);
             float val = pos * freq;
             float fcr = cosf(val);
             float fci = sinf(val);
@@ -157,25 +158,42 @@ static void attention_with_cache(float *output, const float *input,
     int n_heads = cfg->n_heads;
     int head_dim = cfg->head_dim;
 
-    // Buffers for current token's Q, K, V
+    // Bounds checking to prevent buffer overflow
+    if (pos < 0 || pos >= cfg->seq_len) {
+        fprintf(stderr, "ERROR: Position %d out of bounds [0, %d)\n", pos, cfg->seq_len);
+        memset(output, 0, dim * sizeof(float));
+        return;
+    }
+
+    if (cache->cache_pos != pos) {
+        fprintf(stderr, "ERROR: Cache position mismatch (cache=%d, expected=%d)\n",
+                cache->cache_pos, pos);
+        memset(output, 0, dim * sizeof(float));
+        return;
+    }
+
     float *q = (float*)malloc(dim * sizeof(float));
     float *k = (float*)malloc(dim * sizeof(float));
     float *v = (float*)malloc(dim * sizeof(float));
     float *att = (float*)malloc(n_heads * (pos + 1) * sizeof(float));
 
-    // Project input to Q, K, V using weight matrices
+    if (!q || !k || !v || !att) {
+        fprintf(stderr, "ERROR: Memory allocation failed\n");
+        free(q); free(k); free(v); free(att);
+        memset(output, 0, dim * sizeof(float));
+        return;
+    }
+
     cblas_sgemv(CblasRowMajor, CblasNoTrans, dim, dim, 1.0f, w->Wq, dim, input, 1, 0.0f, q, 1);
     cblas_sgemv(CblasRowMajor, CblasNoTrans, dim, dim, 1.0f, w->Wk, dim, input, 1, 0.0f, k, 1);
     cblas_sgemv(CblasRowMajor, CblasNoTrans, dim, dim, 1.0f, w->Wv, dim, input, 1, 0.0f, v, 1);
 
-    // Apply RoPE to Q and K
     apply_rope(q, k, pos, dim, head_dim, n_heads);
 
-    // Store K, V in cache at position pos
     memcpy(cache->k_cache + pos * dim, k, dim * sizeof(float));
     memcpy(cache->v_cache + pos * dim, v, dim * sizeof(float));
+    cache->cache_pos = pos + 1;
 
-    // Multi-head attention
     float *xb = (float*)calloc(dim, sizeof(float));
     float scale = 1.0f / sqrtf((float)head_dim);
 
@@ -206,8 +224,16 @@ static void attention_with_cache(float *output, const float *input,
             sum += att[h * (pos + 1) + t];
         }
 
-        for (int t = 0; t <= pos; t++) {
-            att[h * (pos + 1) + t] /= sum;
+        // Numerical stability: handle degenerate case
+        if (sum < 1e-10f) {
+            float uniform = 1.0f / (pos + 1);
+            for (int t = 0; t <= pos; t++) {
+                att[h * (pos + 1) + t] = uniform;
+            }
+        } else {
+            for (int t = 0; t <= pos; t++) {
+                att[h * (pos + 1) + t] /= sum;
+            }
         }
 
         // Weighted sum of values
