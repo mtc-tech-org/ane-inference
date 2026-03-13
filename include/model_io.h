@@ -158,9 +158,8 @@ static void attention_with_cache(float *output, const float *input,
     int n_heads = cfg->n_heads;
     int head_dim = cfg->head_dim;
 
-    // Bounds checking to prevent buffer overflow
-    if (pos < 0 || pos >= cfg->seq_len) {
-        fprintf(stderr, "ERROR: Position %d out of bounds [0, %d)\n", pos, cfg->seq_len);
+    if (pos < 0) {
+        fprintf(stderr, "ERROR: Position %d is negative\n", pos);
         memset(output, 0, dim * sizeof(float));
         return;
     }
@@ -172,10 +171,15 @@ static void attention_with_cache(float *output, const float *input,
         return;
     }
 
+    kv_cache_advance_window(cache);
+
+    int cache_size = kv_cache_size(cache);
+    int window_start = cache->window_start;
+
     float *q = (float*)malloc(dim * sizeof(float));
     float *k = (float*)malloc(dim * sizeof(float));
     float *v = (float*)malloc(dim * sizeof(float));
-    float *att = (float*)malloc(n_heads * (pos + 1) * sizeof(float));
+    float *att = (float*)malloc(n_heads * (cache_size + 1) * sizeof(float));
 
     if (!q || !k || !v || !att) {
         fprintf(stderr, "ERROR: Memory allocation failed\n");
@@ -190,8 +194,9 @@ static void attention_with_cache(float *output, const float *input,
 
     apply_rope(q, k, pos, dim, head_dim, n_heads);
 
-    memcpy(cache->k_cache + pos * dim, k, dim * sizeof(float));
-    memcpy(cache->v_cache + pos * dim, v, dim * sizeof(float));
+    int cache_slot = kv_cache_get_slot(cache, pos);
+    memcpy(cache->k_cache + cache_slot * dim, k, dim * sizeof(float));
+    memcpy(cache->v_cache + cache_slot * dim, v, dim * sizeof(float));
     cache->cache_pos = pos + 1;
 
     float *xb = (float*)calloc(dim, sizeof(float));
@@ -200,47 +205,48 @@ static void attention_with_cache(float *output, const float *input,
     for (int h = 0; h < n_heads; h++) {
         float *q_head = q + h * head_dim;
 
-        // Compute attention scores with all cached keys (0..pos)
-        for (int t = 0; t <= pos; t++) {
-            float *k_head = cache->k_cache + t * dim + h * head_dim;
+        int att_idx = 0;
+        for (int abs_pos = window_start; abs_pos <= pos; abs_pos++) {
+            int slot = kv_cache_get_slot(cache, abs_pos);
+            float *k_head = cache->k_cache + slot * dim + h * head_dim;
             float score = 0.0f;
             for (int i = 0; i < head_dim; i++) {
                 score += q_head[i] * k_head[i];
             }
-            att[h * (pos + 1) + t] = score * scale;
+            att[h * (cache_size + 1) + att_idx++] = score * scale;
         }
 
-        // Softmax over attention scores
-        float max_score = att[h * (pos + 1)];
-        for (int t = 1; t <= pos; t++) {
-            if (att[h * (pos + 1) + t] > max_score) {
-                max_score = att[h * (pos + 1) + t];
+        int num_tokens = cache_size + 1;
+        float max_score = att[h * num_tokens];
+        for (int t = 1; t < num_tokens; t++) {
+            if (att[h * num_tokens + t] > max_score) {
+                max_score = att[h * num_tokens + t];
             }
         }
 
         float sum = 0.0f;
-        for (int t = 0; t <= pos; t++) {
-            att[h * (pos + 1) + t] = expf(att[h * (pos + 1) + t] - max_score);
-            sum += att[h * (pos + 1) + t];
+        for (int t = 0; t < num_tokens; t++) {
+            att[h * num_tokens + t] = expf(att[h * num_tokens + t] - max_score);
+            sum += att[h * num_tokens + t];
         }
 
-        // Numerical stability: handle degenerate case
         if (sum < 1e-10f) {
-            float uniform = 1.0f / (pos + 1);
-            for (int t = 0; t <= pos; t++) {
-                att[h * (pos + 1) + t] = uniform;
+            float uniform = 1.0f / num_tokens;
+            for (int t = 0; t < num_tokens; t++) {
+                att[h * num_tokens + t] = uniform;
             }
         } else {
-            for (int t = 0; t <= pos; t++) {
-                att[h * (pos + 1) + t] /= sum;
+            for (int t = 0; t < num_tokens; t++) {
+                att[h * num_tokens + t] /= sum;
             }
         }
 
-        // Weighted sum of values
         float *xb_head = xb + h * head_dim;
-        for (int t = 0; t <= pos; t++) {
-            float *v_head = cache->v_cache + t * dim + h * head_dim;
-            float a = att[h * (pos + 1) + t];
+        att_idx = 0;
+        for (int abs_pos = window_start; abs_pos <= pos; abs_pos++) {
+            int slot = kv_cache_get_slot(cache, abs_pos);
+            float *v_head = cache->v_cache + slot * dim + h * head_dim;
+            float a = att[h * num_tokens + att_idx++];
             for (int i = 0; i < head_dim; i++) {
                 xb_head[i] += a * v_head[i];
             }
