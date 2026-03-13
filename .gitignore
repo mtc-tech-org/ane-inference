@@ -1,0 +1,27 @@
+# Build artifacts
+*.o
+*.a
+*.dylib
+ane_inference
+inference
+
+# macOS
+.DS_Store
+*.dSYM/
+
+# Models and data
+*.bin
+!Makefile
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Checkpoints
+*.ckpt
+*.ckpt.bin
+
+# Logs
+*.log

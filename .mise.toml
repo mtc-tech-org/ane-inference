@@ -1,0 +1,77 @@
+# Mise configuration for ANE Inference
+
+[tasks.build]
+description = "Build the ANE inference binary"
+run = """
+xcrun clang -O2 -Wall \
+  -Iinclude \
+  -framework Foundation \
+  -framework IOSurface \
+  -framework CoreML \
+  -framework Accelerate \
+  -ldl -lobjc \
+  -o ane_inference \
+  src/main.m
+"""
+
+[tasks.clean]
+description = "Clean build artifacts"
+run = """
+rm -f ane_inference
+rm -rf ane_inference.dSYM
+"""
+
+[tasks.run]
+description = "Build and run inference"
+depends = ["build"]
+run = "./ane_inference"
+
+[tasks.dev]
+description = "Build with debug symbols"
+run = """
+xcrun clang -g -O0 -Wall \
+  -Iinclude \
+  -framework Foundation \
+  -framework IOSurface \
+  -framework CoreML \
+  -framework Accelerate \
+  -ldl -lobjc \
+  -o ane_inference \
+  src/main.m
+"""
+
+[tasks.release]
+description = "Build optimized release binary"
+run = """
+xcrun clang -O3 -Wall -DNDEBUG \
+  -Iinclude \
+  -framework Foundation \
+  -framework IOSurface \
+  -framework CoreML \
+  -framework Accelerate \
+  -ldl -lobjc \
+  -o ane_inference \
+  src/main.m
+strip ane_inference
+"""
+
+[tasks.test]
+description = "Run inference with test model"
+depends = ["build"]
+run = "./ane_inference --model stories110M.bin --tokens 10"
+
+[tasks.format]
+description = "Format code with clang-format"
+run = """
+find include src -name '*.h' -o -name '*.m' | xargs clang-format -i
+"""
+
+[tasks.check]
+description = "Check code with clang-tidy"
+run = """
+find src -name '*.m' | xargs clang-tidy -checks='-*,readability-*,performance-*'
+"""
+
+[env]
+CC = "xcrun clang"
+CFLAGS = "-O2 -Wall"
