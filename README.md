@@ -1,5 +1,10 @@
 # ANE Inference
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Platform](https://img.shields.io/badge/platform-macOS%2015%2B-lightgrey)](https://www.apple.com/macos/)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M1%20|%20M2%20|%20M3%20|%20M4-blue)](https://www.apple.com/mac/)
+[![Built with Mise](https://img.shields.io/badge/built%20with-mise-blue)](https://mise.jdx.dev/)
+
 Fast transformer inference on Apple Neural Engine (ANE) using reverse-engineered private APIs.
 
 ## What This Is

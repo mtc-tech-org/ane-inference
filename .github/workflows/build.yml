@@ -1,0 +1,38 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Mise
+      run: |
+        curl https://mise.run | sh
+        echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+    - name: Trust Mise config
+      run: mise trust
+
+    - name: Build
+      run: mise run build
+
+    - name: Check binary exists
+      run: |
+        if [ -f ./ane_inference ]; then
+          echo "✅ Binary built successfully"
+          ls -lh ./ane_inference
+        else
+          echo "❌ Binary not found"
+          exit 1
+        fi
+
+    - name: Test help command
+      run: ./ane_inference --help
