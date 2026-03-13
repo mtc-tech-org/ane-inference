@@ -40,11 +40,19 @@ typedef struct {
     float *rms_att, *rms_ffn;
 } LayerWeights;
 
+// KV cache for one layer
+typedef struct {
+    float *k_cache;     // [seq_len, dim] cached keys
+    float *v_cache;     // [seq_len, dim] cached values
+    int cache_pos;      // current cache position (number of cached tokens)
+} KVCache;
+
 // Per-layer activation buffers
 typedef struct {
     float *o_out;       // [dim, seq] Wo output
     float *x2;          // [dim, seq] residual after attn
     float *ffn_out;     // [dim, seq] FFN output
+    KVCache kv_cache;   // KV cache for this layer
 } LayerActs;
 
 // ANE kernel wrapper
@@ -129,6 +137,11 @@ static LayerActs layer_acts_alloc(const ModelConfig *cfg) {
     a.x2 = (float*)malloc(sd * 4);
     a.ffn_out = (float*)malloc(sd * 4);
 
+    // Allocate KV cache [seq_len, dim] for each
+    a.kv_cache.k_cache = (float*)calloc(sd, 4);
+    a.kv_cache.v_cache = (float*)calloc(sd, 4);
+    a.kv_cache.cache_pos = 0;
+
     return a;
 }
 
@@ -136,6 +149,20 @@ static void layer_acts_free(LayerActs *a) {
     free(a->o_out);
     free(a->x2);
     free(a->ffn_out);
+    free(a->kv_cache.k_cache);
+    free(a->kv_cache.v_cache);
+}
+
+// Clear KV cache for a layer
+static void kv_cache_clear(KVCache *cache) {
+    cache->cache_pos = 0;
+}
+
+// Clear all KV caches
+static void clear_all_kv_caches(LayerActs *acts, int n_layers) {
+    for (int i = 0; i < n_layers; i++) {
+        kv_cache_clear(&acts[i].kv_cache);
+    }
 }
 
 // Print model info
