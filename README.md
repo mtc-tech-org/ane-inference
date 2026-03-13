@@ -256,7 +256,7 @@ Compatible with llama2.c model format:
 ## Roadmap
 
 - [x] KV cache support for efficient generation
-- [ ] Dynamic/chunked sequence processing
+- [x] Dynamic/chunked sequence processing
 - [ ] Batch inference
 - [ ] GQA support (Llama 2 70B, Mistral)
 - [ ] Quantization (int8/int4)
