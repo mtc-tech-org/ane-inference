@@ -13,11 +13,12 @@ Lightweight inference engine for running **any** Llama-2 architecture model dire
 
 **Key Features:**
 - ✅ **Dynamic model loading** - Supports any Llama-2 architecture size
-- ✅ **KV cache support** - Efficient O(n) autoregressive generation
+- ✅ **KV cache with sliding window** - Efficient O(n) generation, unlimited sequence length
+- ✅ **Text prompt support** - BPE tokenizer integration for human-readable I/O
 - ✅ **CPU-based inference** - Optimized attention with caching
 - ✅ **Autoregressive text generation** with customizable sampling
 - ✅ **RoPE positional encoding** - Accurate position embeddings
-- ✅ **Comprehensive test suite** - 10 unit tests for correctness
+- ✅ **Comprehensive test suite** - 18 unit tests for correctness
 - ✅ **Automatic memory checking** and model info
 
 ## Supported Models
@@ -85,6 +86,9 @@ wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories42M.bin
 
 # Stories15M (15M params) - fastest
 wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+
+# Tokenizer (required for text prompts)
+wget https://github.com/karpathy/llama2.c/raw/master/tokenizer.bin
 ```
 
 ### Llama 2 Models (Larger, Production)
@@ -120,22 +124,29 @@ mise run clean
 ## Usage
 
 ```bash
-# Run with a model (auto-detects configuration)
-./ane_inference --model stories110M.bin
+# Run with a text prompt (requires tokenizer.bin)
+./ane_inference --model stories15M.bin --prompt "Once upon a time" --tokens 100
 
-# Generate more tokens with custom temperature
+# Generate from BOS token only (no prompt)
 ./ane_inference --model stories110M.bin --tokens 200 --temp 0.8
 
-# Run Llama 2 7B
-./ane_inference --model llama2_7b.bin --tokens 100
+# Custom tokenizer path
+./ane_inference --model llama2_7b.bin --tokenizer tokenizer.bin --prompt "Hello" --tokens 50
+
+# Generate token IDs only (no tokenizer)
+./ane_inference --model stories15M.bin --tokens 100
 ```
 
 ### CLI Options
 
 - `--model <path>`: Path to model file (llama2.c format, **required**)
+- `--prompt <text>`: Text prompt to start generation (requires tokenizer)
+- `--tokenizer <path>`: Path to tokenizer file (default: tokenizer.bin)
 - `--tokens <n>`: Number of tokens to generate (default: 100)
 - `--temp <f>`: Sampling temperature (default: 1.0)
 - `--help`: Show help message
+
+**Note:** When using `--prompt`, the tokenizer is automatically loaded. Without a prompt, the model generates from the BOS token and outputs token IDs only.
 
 ### Example Output
 
@@ -248,7 +259,6 @@ Compatible with llama2.c model format:
 
 ## Limitations
 
-- Fixed sequence length from model config
 - Single-batch inference only
 - CPU-based inference (ANE not used currently)
 - Grouped Query Attention (GQA) not implemented yet
@@ -256,12 +266,12 @@ Compatible with llama2.c model format:
 ## Roadmap
 
 - [x] KV cache support for efficient generation
-- [x] Dynamic/chunked sequence processing
+- [x] Dynamic/chunked sequence processing (sliding window)
+- [x] Tokenizer integration with text prompts
 - [ ] Batch inference
 - [ ] GQA support (Llama 2 70B, Mistral)
 - [ ] Quantization (int8/int4)
-- [ ] Tokenizer integration
-- [ ] Streaming output
+- [ ] Streaming output (SSE/WebSocket)
 - [ ] Speculative decoding
 
 ## Development
