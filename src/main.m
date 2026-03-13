@@ -220,21 +220,20 @@ int main(int argc, char *argv[]) {
         double total_fwd_ms = 0, total_sample_ms = 0;
 
         // Generation loop - process one token at a time with KV cache
+        // Note: Sliding window cache allows unlimited sequence length
         for (int step = 0; step < max_tokens; step++) {
             uint64_t t_step = mach_absolute_time();
 
-            // Current position in sequence
             int pos = n_tokens - 1;
-            if (pos >= cfg.seq_len) {
-                printf("\nReached maximum sequence length (%d)\n", cfg.seq_len);
-                break;
-            }
 
-            // Forward pass for current token with KV cache
             uint64_t t_fwd = mach_absolute_time();
             forward_pass_cached(kern, lw, acts, logits, tokens[pos], pos, rms_final, embed, &cfg);
             double fwd_ms = tb_ms(mach_absolute_time() - t_fwd);
             total_fwd_ms += fwd_ms;
+
+            if (pos == cfg.seq_len) {
+                printf("\n→ Sliding window mode activated (cache size: %d tokens)\n\n", cfg.seq_len);
+            }
 
             // Sample next token
             uint64_t t_sample = mach_absolute_time();

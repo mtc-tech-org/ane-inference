@@ -56,8 +56,9 @@ strip ane_inference
 """
 
 [tasks.test]
-description = "Build and run unit tests"
+description = "Build and run all unit tests"
 run = """
+echo "Running KV Cache tests..."
 xcrun clang -g -O2 -Wall \
   -Iinclude \
   -framework Foundation \
@@ -69,6 +70,20 @@ xcrun clang -g -O2 -Wall \
   tests/test_kv_cache.m
 ./test_kv_cache
 rm -f test_kv_cache
+
+echo ""
+echo "Running Sliding Window tests..."
+xcrun clang -g -O2 -Wall \
+  -Iinclude \
+  -framework Foundation \
+  -framework IOSurface \
+  -framework CoreML \
+  -framework Accelerate \
+  -ldl -lobjc \
+  -o test_sliding_window \
+  tests/test_sliding_window.m
+./test_sliding_window
+rm -f test_sliding_window
 """
 
 [tasks.test-model]

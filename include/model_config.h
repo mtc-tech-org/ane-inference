@@ -45,6 +45,8 @@ typedef struct {
     float *k_cache;     // [seq_len, dim] cached keys
     float *v_cache;     // [seq_len, dim] cached values
     int cache_pos;      // current cache position (number of cached tokens)
+    int window_start;   // absolute position of first cached token (for sliding window)
+    int max_size;       // maximum cache size (seq_len)
 } KVCache;
 
 // Per-layer activation buffers
@@ -141,6 +143,8 @@ static LayerActs layer_acts_alloc(const ModelConfig *cfg) {
     a.kv_cache.k_cache = (float*)calloc(sd, 4);
     a.kv_cache.v_cache = (float*)calloc(sd, 4);
     a.kv_cache.cache_pos = 0;
+    a.kv_cache.window_start = 0;
+    a.kv_cache.max_size = cfg->seq_len;
 
     return a;
 }
@@ -156,6 +160,30 @@ static void layer_acts_free(LayerActs *a) {
 // Clear KV cache for a layer
 static void kv_cache_clear(KVCache *cache) {
     cache->cache_pos = 0;
+    cache->window_start = 0;
+}
+
+// Get cache slot for absolute position (circular buffer)
+static inline int kv_cache_get_slot(const KVCache *cache, int abs_pos) {
+    return abs_pos % cache->max_size;
+}
+
+// Get the number of valid tokens in cache
+static inline int kv_cache_size(const KVCache *cache) {
+    int size = cache->cache_pos - cache->window_start;
+    return (size < cache->max_size) ? size : cache->max_size;
+}
+
+// Check if cache needs to slide window (is full)
+static inline bool kv_cache_is_full(const KVCache *cache) {
+    return (cache->cache_pos - cache->window_start) >= cache->max_size;
+}
+
+// Advance window when cache is full (for next token insertion)
+static inline void kv_cache_advance_window(KVCache *cache) {
+    if (kv_cache_is_full(cache)) {
+        cache->window_start++;
+    }
 }
 
 // Clear all KV caches
