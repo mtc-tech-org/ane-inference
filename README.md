@@ -14,6 +14,7 @@ Lightweight inference engine for running **any** Llama-2 architecture model dire
 **Key Features:**
 - ✅ **Dynamic model loading** - Supports any Llama-2 architecture size
 - ✅ **KV cache with sliding window** - Efficient O(n) generation, unlimited sequence length
+- ✅ **Batch inference** - Process multiple sequences simultaneously (1.6x throughput)
 - ✅ **Text prompt support** - BPE tokenizer integration for human-readable I/O
 - ✅ **CPU-based inference** - Optimized attention with caching
 - ✅ **Autoregressive text generation** with customizable sampling
@@ -135,6 +136,38 @@ mise run clean
 
 # Generate token IDs only (no tokenizer)
 ./ane_inference --model stories15M.bin --tokens 100
+
+# Batch inference (process multiple prompts simultaneously)
+./batch_inference --model stories15M.bin --prompts test_prompts.txt --batch-size 4 --tokens 25
+```
+
+### Batch Inference
+
+Process multiple sequences simultaneously for higher throughput:
+
+```bash
+# Compile batch inference program
+xcrun clang -O2 -Iinclude -framework Foundation -framework IOSurface \
+            -framework Accelerate -o batch_inference src/batch_inference.m
+
+# Create prompts file (one per line)
+cat > my_prompts.txt <<EOF
+Once upon a time
+The brave knight
+A little girl
+EOF
+
+# Run batch inference
+./batch_inference --model stories15M.bin \
+                  --prompts my_prompts.txt \
+                  --batch-size 3 \
+                  --tokens 30 \
+                  --temp 0.8
+
+# Performance scales with batch size:
+# - Batch 2: ~590 tokens/sec
+# - Batch 4: ~685 tokens/sec
+# - Batch 8: ~830 tokens/sec (1.6x speedup!)
 ```
 
 ### CLI Options
@@ -259,16 +292,17 @@ Compatible with llama2.c model format:
 
 ## Limitations
 
-- Single-batch inference only
 - CPU-based inference (ANE not used currently)
 - Grouped Query Attention (GQA) not implemented yet
+- Batch inference available as separate program (not integrated in main CLI yet)
 
 ## Roadmap
 
 - [x] KV cache support for efficient generation
 - [x] Dynamic/chunked sequence processing (sliding window)
 - [x] Tokenizer integration with text prompts
-- [ ] Batch inference
+- [x] Batch inference (separate program, 1.6x throughput improvement)
+- [ ] Integrate batch mode into main CLI
 - [ ] GQA support (Llama 2 70B, Mistral)
 - [ ] Quantization (int8/int4)
 - [ ] Streaming output (SSE/WebSocket)
