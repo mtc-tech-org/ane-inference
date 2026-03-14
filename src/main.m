@@ -3,6 +3,7 @@
 #include "../include/model_config.h"
 #include "../include/model_io.h"
 #include "../include/ane_compiler.h"
+#include "../include/tokenizer.h"
 #include <time.h>
 
 // Compile forward kernels for one layer
@@ -142,20 +143,26 @@ int main(int argc, char *argv[]) {
 
         // Parse args
         const char *model_path = "stories110M.bin";
+        const char *tokenizer_path = "tokenizer.bin";
+        const char *prompt_text = NULL;
         int max_tokens = 100;
         float temperature = 1.0f;
         int prompt_length = 1;  // Start with BOS token
 
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--model") == 0 && i+1 < argc) model_path = argv[++i];
+            else if (strcmp(argv[i], "--tokenizer") == 0 && i+1 < argc) tokenizer_path = argv[++i];
+            else if (strcmp(argv[i], "--prompt") == 0 && i+1 < argc) prompt_text = argv[++i];
             else if (strcmp(argv[i], "--tokens") == 0 && i+1 < argc) max_tokens = atoi(argv[++i]);
             else if (strcmp(argv[i], "--temp") == 0 && i+1 < argc) temperature = atof(argv[++i]);
             else if (strcmp(argv[i], "--help") == 0) {
                 printf("Usage: %s [options]\n", argv[0]);
-                printf("  --model <path>   Model file (llama2.c format)\n");
-                printf("  --tokens <n>     Number of tokens to generate (default: 100)\n");
-                printf("  --temp <f>       Sampling temperature (default: 1.0)\n");
-                printf("  --help           Show this help\n");
+                printf("  --model <path>      Model file (llama2.c format)\n");
+                printf("  --tokenizer <path>  Tokenizer file (default: tokenizer.bin)\n");
+                printf("  --prompt <text>     Text prompt to start generation\n");
+                printf("  --tokens <n>        Number of tokens to generate (default: 100)\n");
+                printf("  --temp <f>          Sampling temperature (default: 1.0)\n");
+                printf("  --help              Show this help\n");
                 return 0;
             }
         }
@@ -202,18 +209,92 @@ int main(int argc, char *argv[]) {
         // This avoids the need to recompile ANE kernels for incremental processing
         printf("Using CPU inference with KV cache (no ANE compilation needed)\n\n");
 
+        // Load tokenizer if using text prompts
+        Tokenizer tokenizer;
+        int use_tokenizer = 0;
+        if (prompt_text != NULL) {
+            // Validate prompt length
+            size_t prompt_len = strlen(prompt_text);
+            if (prompt_len == 0) {
+                printf("ERROR: Empty prompt provided\n");
+                return 1;
+            }
+            if (prompt_len > MAX_PROMPT_LENGTH) {
+                printf("ERROR: Prompt too long (%zu chars, max %d)\n", prompt_len, MAX_PROMPT_LENGTH);
+                return 1;
+            }
+
+            printf("Loading tokenizer from %s...\n", tokenizer_path);
+            if (!build_tokenizer(&tokenizer, tokenizer_path, cfg.vocab_size)) {
+                printf("ERROR: Failed to build tokenizer\n");
+                return 1;
+            }
+            printf("Tokenizer loaded\n\n");
+            use_tokenizer = 1;
+        }
+
         // Allocate inference buffers
         float *logits = (float*)malloc(cfg.vocab_size * sizeof(float));
         uint16_t *tokens = (uint16_t*)calloc(cfg.seq_len + max_tokens, 2);
 
-        // Initialize with BOS token (assuming token 1 is BOS)
-        tokens[0] = 1;
-        int n_tokens = prompt_length;
+        // Initialize tokens
+        int n_tokens = 0;
+        if (prompt_text != NULL) {
+            printf("Encoding prompt: \"%s\"\n", prompt_text);
+
+            // Allocate conservatively: worst case is ~2x chars for BPE + BOS/EOS
+            size_t prompt_len = strlen(prompt_text);
+            int max_prompt_tokens = (int)(prompt_len * 2 + 10);
+            int *prompt_tokens = (int*)malloc(max_prompt_tokens * sizeof(int));
+            if (!prompt_tokens) {
+                printf("ERROR: Out of memory allocating prompt token buffer\n");
+                if (use_tokenizer) free_tokenizer(&tokenizer);
+                return 1;
+            }
+
+            if (!encode(&tokenizer, prompt_text, 1, 0, prompt_tokens, max_prompt_tokens, &n_tokens)) {
+                printf("ERROR: Failed to encode prompt\n");
+                free(prompt_tokens);
+                if (use_tokenizer) free_tokenizer(&tokenizer);
+                return 1;
+            }
+            printf("Prompt encoded to %d tokens\n\n", n_tokens);
+
+            for (int i = 0; i < n_tokens; i++) {
+                tokens[i] = (uint16_t)prompt_tokens[i];
+            }
+            free(prompt_tokens);
+
+            printf("Prompt: ");
+            for (int i = 0; i < n_tokens; i++) {
+                const char *piece = decode(&tokenizer, i > 0 ? tokens[i-1] : 0, tokens[i]);
+                safe_printf(piece);
+            }
+            printf("\n\n");
+        } else {
+            tokens[0] = 1;
+            n_tokens = 1;
+        }
+
+        prompt_length = n_tokens;
 
         // Clear all KV caches before generation
         clear_all_kv_caches(acts, cfg.n_layers);
 
-        printf("Generating %d tokens with temperature %.2f (with KV cache)...\n\n", max_tokens, temperature);
+        // Prefill phase: process all prompt tokens to populate KV cache
+        if (n_tokens > 1) {
+            printf("Processing prompt tokens (prefill)...\n");
+            for (int pos = 0; pos < n_tokens - 1; pos++) {
+                forward_pass_cached(kern, lw, acts, logits, tokens[pos], pos, rms_final, embed, &cfg);
+            }
+            printf("Prefill complete (%d tokens processed)\n\n", n_tokens - 1);
+        }
+
+        if (use_tokenizer) {
+            printf("Generating %d tokens with temperature %.2f...\n\n", max_tokens, temperature);
+        } else {
+            printf("Generating %d tokens with temperature %.2f (token IDs only)...\n\n", max_tokens, temperature);
+        }
         srand48(time(NULL));
 
         uint64_t t_start = mach_absolute_time();
@@ -246,17 +327,27 @@ int main(int argc, char *argv[]) {
             // Append token
             tokens[n_tokens++] = next_token;
 
-            // Print progress
-            if (step % 10 == 0 || step < 5) {
-                printf("Step %3d: token=%5d (%.1fms total, %.1fms fwd, %.1fms sample)\n",
-                       step, next_token, step_ms, fwd_ms, sample_ms);
-            } else if (step % 50 == 49) {
-                printf("...\n");
+            // Print output
+            if (use_tokenizer) {
+                const char *piece = decode(&tokenizer, tokens[n_tokens - 2], next_token);
+                safe_printf(piece);
+                fflush(stdout);
+            } else {
+                if (step % 10 == 0 || step < 5) {
+                    printf("Step %3d: token=%5d (%.1fms total, %.1fms fwd, %.1fms sample)\n",
+                           step, next_token, step_ms, fwd_ms, sample_ms);
+                } else if (step % 50 == 49) {
+                    printf("...\n");
+                }
             }
 
             // Stop on EOS (assuming token 2 is EOS)
             if (next_token == 2) {
-                printf("\nGeneration stopped (EOS token)\n");
+                if (use_tokenizer) {
+                    printf("\n");
+                } else {
+                    printf("\nGeneration stopped (EOS token)\n");
+                }
                 break;
             }
         }
@@ -284,6 +375,11 @@ int main(int argc, char *argv[]) {
         free(embed);
         free(logits);
         free(tokens);
+
+        // Free tokenizer if it was loaded
+        if (use_tokenizer) {
+            free_tokenizer(&tokenizer);
+        }
 
         printf("\nDone!\n");
     }
