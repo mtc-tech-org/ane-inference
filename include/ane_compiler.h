@@ -77,7 +77,7 @@ static NSString *gen_sdpa_fwd_taps(const ModelConfig *cfg) {
         @"    string fp16 = const()[val=string(\"fp16\")];\n"
         @"    tensor<fp16,[1,%d,1,%d]> x16 = cast(dtype=fp16,x=x);\n"
         // RMSNorm1
-        @"    tensor<fp16,[1,%d,1,%d]> rms1 = const()[val=tensor<fp16,[1,%d,1,%d]>(BLOBFILE(path=string(\"@model_path/weights/rms1.bin\"),offset=uint64(64)))];\n"
+        @"    tensor<fp16,[1,%d,1,1]> rms1 = const()[val=tensor<fp16,[1,%d,1,1]>(BLOBFILE(path=string(\"@model_path/weights/rms1.bin\"),offset=uint64(64)))];\n"
         @"    tensor<fp16,[1,1,1,%d]> reduce = reduce_sum(axes=tensor<int32,[1]>([1]),keep_dims=bool(true),x=mul(x=x16,y=x16));\n"
         @"    tensor<fp16,[1,1,1,%d]> mean = mul(x=reduce,y=const()[val=fp16(%e)]);\n"
         @"    tensor<fp16,[1,1,1,%d]> add_eps = add(x=mean,y=const()[val=fp16(1e-5)]);\n"
@@ -127,7 +127,7 @@ static NSString *gen_sdpa_fwd_taps(const ModelConfig *cfg) {
         DIM, SEQ,
         DIM, SEQ,
         // RMSNorm
-        DIM, SEQ, DIM, SEQ,
+        DIM, DIM,
         SEQ,
         SEQ, 1.0f/DIM,
         SEQ,
@@ -178,7 +178,7 @@ static NSString *gen_ffn_fwd_taps(const ModelConfig *cfg) {
         @"    string fp16 = const()[val=string(\"fp16\")];\n"
         @"    tensor<fp16,[1,%d,1,%d]> x16 = cast(dtype=fp16,x=x);\n"
         // RMSNorm2
-        @"    tensor<fp16,[1,%d,1,%d]> rms2 = const()[val=tensor<fp16,[1,%d,1,%d]>(BLOBFILE(path=string(\"@model_path/weights/rms2.bin\"),offset=uint64(64)))];\n"
+        @"    tensor<fp16,[1,%d,1,1]> rms2 = const()[val=tensor<fp16,[1,%d,1,1]>(BLOBFILE(path=string(\"@model_path/weights/rms2.bin\"),offset=uint64(64)))];\n"
         @"    tensor<fp16,[1,1,1,%d]> reduce = reduce_sum(axes=tensor<int32,[1]>([1]),keep_dims=bool(true),x=mul(x=x16,y=x16));\n"
         @"    tensor<fp16,[1,1,1,%d]> mean = mul(x=reduce,y=const()[val=fp16(%e)]);\n"
         @"    tensor<fp16,[1,1,1,%d]> add_eps = add(x=mean,y=const()[val=fp16(1e-5)]);\n"
@@ -213,7 +213,7 @@ static NSString *gen_ffn_fwd_taps(const ModelConfig *cfg) {
         DIM, SEQ,
         DIM, SEQ,
         // RMSNorm
-        DIM, SEQ, DIM, SEQ,
+        DIM, DIM,
         SEQ,
         SEQ, 1.0f/DIM,
         SEQ,
@@ -323,7 +323,6 @@ static Kern *compile_kern_mil_w(NSString *mil, NSDictionary *weights, size_t in_
 }
 
 // Evaluate ANE kernel
-__attribute__((unused))
 static bool ane_eval(Kern *k) {
     NSError *e = nil;
     id mdl = (__bridge id)k->model;
