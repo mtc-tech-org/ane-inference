@@ -213,8 +213,22 @@ int main(int argc, char *argv[]) {
         Tokenizer tokenizer;
         int use_tokenizer = 0;
         if (prompt_text != NULL) {
+            // Validate prompt length
+            size_t prompt_len = strlen(prompt_text);
+            if (prompt_len == 0) {
+                printf("ERROR: Empty prompt provided\n");
+                return 1;
+            }
+            if (prompt_len > MAX_PROMPT_LENGTH) {
+                printf("ERROR: Prompt too long (%zu chars, max %d)\n", prompt_len, MAX_PROMPT_LENGTH);
+                return 1;
+            }
+
             printf("Loading tokenizer from %s...\n", tokenizer_path);
-            build_tokenizer(&tokenizer, tokenizer_path, cfg.vocab_size);
+            if (!build_tokenizer(&tokenizer, tokenizer_path, cfg.vocab_size)) {
+                printf("ERROR: Failed to build tokenizer\n");
+                return 1;
+            }
             printf("Tokenizer loaded\n\n");
             use_tokenizer = 1;
         }
@@ -227,8 +241,23 @@ int main(int argc, char *argv[]) {
         int n_tokens = 0;
         if (prompt_text != NULL) {
             printf("Encoding prompt: \"%s\"\n", prompt_text);
-            int *prompt_tokens = (int*)malloc((strlen(prompt_text) + 10) * sizeof(int));
-            encode(&tokenizer, prompt_text, 1, 0, prompt_tokens, &n_tokens);
+
+            // Allocate conservatively: worst case is ~2x chars for BPE + BOS/EOS
+            size_t prompt_len = strlen(prompt_text);
+            int max_prompt_tokens = (int)(prompt_len * 2 + 10);
+            int *prompt_tokens = (int*)malloc(max_prompt_tokens * sizeof(int));
+            if (!prompt_tokens) {
+                printf("ERROR: Out of memory allocating prompt token buffer\n");
+                if (use_tokenizer) free_tokenizer(&tokenizer);
+                return 1;
+            }
+
+            if (!encode(&tokenizer, prompt_text, 1, 0, prompt_tokens, max_prompt_tokens, &n_tokens)) {
+                printf("ERROR: Failed to encode prompt\n");
+                free(prompt_tokens);
+                if (use_tokenizer) free_tokenizer(&tokenizer);
+                return 1;
+            }
             printf("Prompt encoded to %d tokens\n\n", n_tokens);
 
             for (int i = 0; i < n_tokens; i++) {
@@ -238,7 +267,7 @@ int main(int argc, char *argv[]) {
 
             printf("Prompt: ");
             for (int i = 0; i < n_tokens; i++) {
-                char *piece = decode(&tokenizer, i > 0 ? tokens[i-1] : 0, tokens[i]);
+                const char *piece = decode(&tokenizer, i > 0 ? tokens[i-1] : 0, tokens[i]);
                 safe_printf(piece);
             }
             printf("\n\n");
@@ -300,7 +329,7 @@ int main(int argc, char *argv[]) {
 
             // Print output
             if (use_tokenizer) {
-                char *piece = decode(&tokenizer, tokens[n_tokens - 2], next_token);
+                const char *piece = decode(&tokenizer, tokens[n_tokens - 2], next_token);
                 safe_printf(piece);
                 fflush(stdout);
             } else {
@@ -346,6 +375,11 @@ int main(int argc, char *argv[]) {
         free(embed);
         free(logits);
         free(tokens);
+
+        // Free tokenizer if it was loaded
+        if (use_tokenizer) {
+            free_tokenizer(&tokenizer);
+        }
 
         printf("\nDone!\n");
     }
