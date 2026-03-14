@@ -287,3 +287,199 @@ static int sample_token(float *logits, int vocab_size, float temperature) {
     }
     return vocab_size - 1;
 }
+
+// Batched attention with cache - processes all sequences in a batch
+static void batched_attention_with_cache(float *outputs, const float *inputs,
+                                        LayerWeights *w, BatchedKVCache *cache,
+                                        const int *positions, int batch_size,
+                                        const ModelConfig *cfg) {
+    int dim = cfg->dim;
+
+    // Process each sequence in the batch
+    for (int b = 0; b < batch_size; b++) {
+        int pos = positions[b];
+        const float *input = inputs + b * dim;
+        float *output = outputs + b * dim;
+
+        // Create a single-sequence KVCache view for this batch element
+        KVCache single_cache;
+        single_cache.k_cache = cache->k_cache + b * cache->max_size * cache->dim;
+        single_cache.v_cache = cache->v_cache + b * cache->max_size * cache->dim;
+        single_cache.cache_pos = cache->cache_pos[b];
+        single_cache.window_start = cache->window_start[b];
+        single_cache.max_size = cache->max_size;
+
+        // Process using single-sequence attention
+        attention_with_cache(output, input, w, &single_cache, pos, cfg);
+
+        // Update batched cache state
+        cache->cache_pos[b] = single_cache.cache_pos;
+        cache->window_start[b] = single_cache.window_start;
+    }
+}
+
+// Batched forward pass for single token with KV cache
+static void batched_forward_pass_cached(LayerKernels *kern, LayerWeights *lw,
+                                       BatchedLayerActs *acts, float *logits_batch,
+                                       const uint16_t *tokens, const int *positions,
+                                       int batch_size, float *rms_final,
+                                       float *embed, const ModelConfig *cfg) {
+    int DIM = cfg->dim;
+    int VOCAB = cfg->vocab_size;
+    int n_layers = cfg->n_layers;
+
+    // Allocate temporary buffers for batch processing
+    float *x_batch = (float*)malloc(batch_size * DIM * sizeof(float));
+    if (!x_batch) {
+        fprintf(stderr, "ERROR: Failed to allocate batch buffer\n");
+        return;
+    }
+
+    // Get embeddings for all tokens in batch
+    for (int b = 0; b < batch_size; b++) {
+        int token = tokens[b];
+        for (int d = 0; d < DIM; d++) {
+            x_batch[b * DIM + d] = embed[token * DIM + d];
+        }
+    }
+
+    // Process through all layers
+    for (int L = 0; L < n_layers; L++) {
+        BatchedLayerActs *ac = &acts[L];
+
+        // RMSNorm + Attention for all sequences
+        float *x_norm = (float*)malloc(batch_size * DIM * sizeof(float));
+        if (!x_norm) {
+            fprintf(stderr, "ERROR: Failed to allocate norm buffer\n");
+            free(x_batch);
+            return;
+        }
+
+        for (int b = 0; b < batch_size; b++) {
+            float *x = x_batch + b * DIM;
+            float *norm = x_norm + b * DIM;
+
+            // RMSNorm
+            float sum_sq = 0.0f;
+            for (int d = 0; d < DIM; d++) {
+                sum_sq += x[d] * x[d];
+            }
+            float rms = sqrtf(sum_sq / DIM + 1e-5f);
+            float scale = 1.0f / rms;
+            for (int d = 0; d < DIM; d++) {
+                norm[d] = x[d] * scale * lw[L].rms_att[d];
+            }
+        }
+
+        // Batched attention
+        float *att_out = (float*)malloc(batch_size * DIM * sizeof(float));
+        if (!att_out) {
+            fprintf(stderr, "ERROR: Failed to allocate attention output\n");
+            free(x_norm);
+            free(x_batch);
+            return;
+        }
+
+        batched_attention_with_cache(att_out, x_norm, &lw[L], &ac->kv_cache,
+                                     positions, batch_size, cfg);
+        free(x_norm);
+
+        // Residual connection
+        for (int b = 0; b < batch_size; b++) {
+            for (int d = 0; d < DIM; d++) {
+                x_batch[b * DIM + d] += att_out[b * DIM + d];
+            }
+        }
+        free(att_out);
+
+        // RMSNorm + FFN for all sequences
+        float *x2_norm = (float*)malloc(batch_size * DIM * sizeof(float));
+        if (!x2_norm) {
+            fprintf(stderr, "ERROR: Failed to allocate norm buffer\n");
+            free(x_batch);
+            return;
+        }
+
+        for (int b = 0; b < batch_size; b++) {
+            float *x = x_batch + b * DIM;
+            float *norm = x2_norm + b * DIM;
+
+            // RMSNorm
+            float sum_sq = 0.0f;
+            for (int d = 0; d < DIM; d++) {
+                sum_sq += x[d] * x[d];
+            }
+            float rms = sqrtf(sum_sq / DIM + 1e-5f);
+            float scale = 1.0f / rms;
+            for (int d = 0; d < DIM; d++) {
+                norm[d] = x[d] * scale * lw[L].rms_ffn[d];
+            }
+        }
+
+        // FFN for all sequences
+        for (int b = 0; b < batch_size; b++) {
+            float *norm = x2_norm + b * DIM;
+            float *h1 = (float*)malloc(cfg->hidden_dim * sizeof(float));
+            float *h3 = (float*)malloc(cfg->hidden_dim * sizeof(float));
+
+            if (!h1 || !h3) {
+                free(h1); free(h3);
+                continue;
+            }
+
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
+                       1.0f, lw[L].W1, DIM, norm, 1, 0.0f, h1, 1);
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, cfg->hidden_dim, DIM,
+                       1.0f, lw[L].W3, DIM, norm, 1, 0.0f, h3, 1);
+
+            // SwiGLU activation
+            for (int i = 0; i < cfg->hidden_dim; i++) {
+                float silu = h1[i] / (1.0f + expf(-h1[i]));
+                h1[i] = silu * h3[i];
+            }
+            free(h3);
+
+            // Output projection
+            float *ffn_out = (float*)malloc(DIM * sizeof(float));
+            if (ffn_out) {
+                cblas_sgemv(CblasRowMajor, CblasNoTrans, DIM, cfg->hidden_dim,
+                           1.0f, lw[L].W2, cfg->hidden_dim, h1, 1, 0.0f, ffn_out, 1);
+
+                // Residual connection
+                for (int d = 0; d < DIM; d++) {
+                    x_batch[b * DIM + d] += ffn_out[d];
+                }
+                free(ffn_out);
+            }
+            free(h1);
+        }
+        free(x2_norm);
+    }
+
+    // Final RMSNorm and classifier for all sequences
+    for (int b = 0; b < batch_size; b++) {
+        float *x = x_batch + b * DIM;
+        float *logits = logits_batch + b * VOCAB;
+        float *x_final = (float*)malloc(DIM * sizeof(float));
+
+        if (!x_final) continue;
+
+        // Final RMSNorm
+        float sum_sq = 0.0f;
+        for (int d = 0; d < DIM; d++) {
+            sum_sq += x[d] * x[d];
+        }
+        float rms = sqrtf(sum_sq / DIM + 1e-5f);
+        float scale = 1.0f / rms;
+        for (int d = 0; d < DIM; d++) {
+            x_final[d] = x[d] * scale * rms_final[d];
+        }
+
+        // Classifier
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, VOCAB, DIM,
+                   1.0f, embed, DIM, x_final, 1, 0.0f, logits, 1);
+        free(x_final);
+    }
+
+    free(x_batch);
+}

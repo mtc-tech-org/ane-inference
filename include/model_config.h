@@ -49,13 +49,47 @@ typedef struct {
     int max_size;       // maximum cache size (seq_len)
 } KVCache;
 
+// Batched KV cache for one layer (supports multiple sequences)
+typedef struct {
+    float *k_cache;     // [batch_size, seq_len, dim] cached keys
+    float *v_cache;     // [batch_size, seq_len, dim] cached values
+    int *cache_pos;     // [batch_size] current cache position per sequence
+    int *window_start;  // [batch_size] window start per sequence
+    int batch_size;     // number of sequences in batch
+    int max_size;       // maximum cache size (seq_len)
+    int dim;            // feature dimension
+} BatchedKVCache;
+
+// Sequence state for batch processing
+typedef struct {
+    uint16_t *tokens;   // [max_len] token buffer for this sequence
+    int n_tokens;       // current number of tokens
+    bool done;          // whether sequence has finished (EOS)
+    int max_tokens;     // maximum token capacity
+} SequenceState;
+
+// Batch manager
+typedef struct {
+    SequenceState *sequences;  // [batch_size] per-sequence state
+    int batch_size;            // number of sequences
+    int active_count;          // number of non-finished sequences
+} BatchManager;
+
 // Per-layer activation buffers
 typedef struct {
     float *o_out;       // [dim, seq] Wo output
     float *x2;          // [dim, seq] residual after attn
     float *ffn_out;     // [dim, seq] FFN output
-    KVCache kv_cache;   // KV cache for this layer
+    KVCache kv_cache;   // KV cache for this layer (single sequence)
 } LayerActs;
+
+// Per-layer activation buffers for batched inference
+typedef struct {
+    float *o_out;         // [batch_size, dim, seq] Wo output
+    float *x2;            // [batch_size, dim, seq] residual after attn
+    float *ffn_out;       // [batch_size, dim, seq] FFN output
+    BatchedKVCache kv_cache;  // Batched KV cache for this layer
+} BatchedLayerActs;
 
 // ANE kernel wrapper
 typedef struct {
@@ -155,6 +189,103 @@ static void layer_acts_free(LayerActs *a) {
     free(a->ffn_out);
     free(a->kv_cache.k_cache);
     free(a->kv_cache.v_cache);
+}
+
+// Batched allocation functions
+static BatchedLayerActs batched_layer_acts_alloc(const ModelConfig *cfg, int batch_size) {
+    BatchedLayerActs a;
+    size_t sd = cfg->seq_len * cfg->dim;
+    size_t bsd = batch_size * sd;
+
+    a.o_out = (float*)malloc(bsd * 4);
+    a.x2 = (float*)malloc(bsd * 4);
+    a.ffn_out = (float*)malloc(bsd * 4);
+
+    // Allocate batched KV cache [batch_size, seq_len, dim]
+    a.kv_cache.k_cache = (float*)calloc(bsd, 4);
+    a.kv_cache.v_cache = (float*)calloc(bsd, 4);
+    a.kv_cache.cache_pos = (int*)calloc(batch_size, sizeof(int));
+    a.kv_cache.window_start = (int*)calloc(batch_size, sizeof(int));
+    a.kv_cache.batch_size = batch_size;
+    a.kv_cache.max_size = cfg->seq_len;
+    a.kv_cache.dim = cfg->dim;
+
+    return a;
+}
+
+static void batched_layer_acts_free(BatchedLayerActs *a) {
+    free(a->o_out);
+    free(a->x2);
+    free(a->ffn_out);
+    free(a->kv_cache.k_cache);
+    free(a->kv_cache.v_cache);
+    free(a->kv_cache.cache_pos);
+    free(a->kv_cache.window_start);
+}
+
+// Batch manager functions
+static BatchManager batch_manager_alloc(int batch_size, int max_tokens_per_seq) {
+    BatchManager bm;
+    bm.batch_size = batch_size;
+    bm.active_count = batch_size;
+    bm.sequences = (SequenceState*)malloc(batch_size * sizeof(SequenceState));
+
+    for (int i = 0; i < batch_size; i++) {
+        bm.sequences[i].tokens = (uint16_t*)calloc(max_tokens_per_seq, sizeof(uint16_t));
+        bm.sequences[i].n_tokens = 0;
+        bm.sequences[i].done = false;
+        bm.sequences[i].max_tokens = max_tokens_per_seq;
+    }
+
+    return bm;
+}
+
+static void batch_manager_free(BatchManager *bm) {
+    if (bm->sequences) {
+        for (int i = 0; i < bm->batch_size; i++) {
+            free(bm->sequences[i].tokens);
+        }
+        free(bm->sequences);
+        bm->sequences = NULL;
+    }
+}
+
+// Clear batched KV cache for all sequences in a layer
+static void batched_kv_cache_clear(BatchedKVCache *cache) {
+    for (int b = 0; b < cache->batch_size; b++) {
+        cache->cache_pos[b] = 0;
+        cache->window_start[b] = 0;
+    }
+}
+
+// Get cache slot for absolute position in batched cache
+static inline int batched_kv_cache_get_slot(const BatchedKVCache *cache, int abs_pos) {
+    return abs_pos % cache->max_size;
+}
+
+// Get cache size for a specific sequence in batch
+static inline int batched_kv_cache_size(const BatchedKVCache *cache, int batch_idx) {
+    int size = cache->cache_pos[batch_idx] - cache->window_start[batch_idx];
+    return (size < cache->max_size) ? size : cache->max_size;
+}
+
+// Check if cache is full for a specific sequence
+static inline bool batched_kv_cache_is_full(const BatchedKVCache *cache, int batch_idx) {
+    return (cache->cache_pos[batch_idx] - cache->window_start[batch_idx]) >= cache->max_size;
+}
+
+// Advance window for a specific sequence when cache is full
+static inline void batched_kv_cache_advance_window(BatchedKVCache *cache, int batch_idx) {
+    if (batched_kv_cache_is_full(cache, batch_idx)) {
+        cache->window_start[batch_idx]++;
+    }
+}
+
+// Clear all batched KV caches for all layers
+static void clear_all_batched_kv_caches(BatchedLayerActs *acts, int n_layers) {
+    for (int i = 0; i < n_layers; i++) {
+        batched_kv_cache_clear(&acts[i].kv_cache);
+    }
 }
 
 // Clear KV cache for a layer
