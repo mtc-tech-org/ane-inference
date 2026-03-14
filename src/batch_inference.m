@@ -148,6 +148,50 @@ int main(int argc, char *argv[]) {
         uint16_t *current_tokens = (uint16_t*)malloc(batch_size * sizeof(uint16_t));
         int *positions = (int*)malloc(batch_size * sizeof(int));
 
+        // Prefill phase: process all prompt tokens to populate KV cache
+        // We need to process each sequence's prompt independently since they have different lengths
+        printf("Prefill phase: processing prompt tokens...\n");
+        int total_prefill_tokens = 0;
+
+        // Track current prefill position for each sequence
+        int *prefill_pos = (int*)calloc(batch_size, sizeof(int));
+        int max_prompt_len = 0;
+        for (int b = 0; b < batch_size; b++) {
+            if (bm.sequences[b].n_tokens - 1 > max_prompt_len) {
+                max_prompt_len = bm.sequences[b].n_tokens - 1;
+            }
+        }
+
+        // Process prompts step by step
+        for (int step = 0; step < max_prompt_len; step++) {
+            // Prepare batch for this step
+            for (int b = 0; b < batch_size; b++) {
+                if (prefill_pos[b] < bm.sequences[b].n_tokens - 1) {
+                    current_tokens[b] = bm.sequences[b].tokens[prefill_pos[b]];
+                    positions[b] = prefill_pos[b];
+                } else {
+                    // This sequence is done with prefill, use dummy values
+                    current_tokens[b] = 0;
+                    positions[b] = -1; // Mark as inactive
+                }
+            }
+
+            // Process batch (batched_attention will skip sequences with pos=-1)
+            batched_forward_pass_cached(kern, lw, acts, logits_batch, current_tokens,
+                                       positions, batch_size, rms_final, embed, &cfg);
+
+            // Advance positions for active sequences
+            for (int b = 0; b < batch_size; b++) {
+                if (prefill_pos[b] < bm.sequences[b].n_tokens - 1) {
+                    prefill_pos[b]++;
+                    total_prefill_tokens++;
+                }
+            }
+        }
+
+        free(prefill_pos);
+        printf("Prefill complete (%d tokens processed)\n\n", total_prefill_tokens);
+
         printf("Generating %d tokens per sequence...\n\n", max_tokens);
         srand48(time(NULL));
 

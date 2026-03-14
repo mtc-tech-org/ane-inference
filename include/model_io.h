@@ -298,6 +298,14 @@ static void batched_attention_with_cache(float *outputs, const float *inputs,
     // Process each sequence in the batch
     for (int b = 0; b < batch_size; b++) {
         int pos = positions[b];
+
+        // Skip inactive sequences (pos < 0 means this sequence is done with prefill)
+        if (pos < 0) {
+            // Zero out output for inactive sequences
+            memset(outputs + b * dim, 0, dim * sizeof(float));
+            continue;
+        }
+
         const float *input = inputs + b * dim;
         float *output = outputs + b * dim;
 
