@@ -72,17 +72,31 @@ void test_rope_frequency_calculation() {
         k[i] = 1.0f;
     }
 
-    apply_rope(q, k, 0, dim, head_dim, n_heads);
+    // Non-zero position: at pos 0 every rotation is the identity and any
+    // frequency formula would pass.
+    int pos = 3;
+    apply_rope(q, k, pos, dim, head_dim, n_heads);
 
-    for (int i = 0; i < dim; i += 2) {
-        float freq = 1.0f / powf(10000.0f, (float)(2 * (i % head_dim)) / (float)head_dim);
-        float val = 0 * freq;
-        float expected_real = cosf(val);
-        float expected_imag = sinf(val);
+    for (int h = 0; h < n_heads; h++) {
+        for (int pair = 0; pair < head_dim / 2; pair++) {
+            // Standard RoPE: theta_pair = 10000^(-2*pair/head_dim)
+            float freq = 1.0f / powf(10000.0f, (float)(2 * pair) / (float)head_dim);
+            float val = pos * freq;
+            float c = cosf(val);
+            float s = sinf(val);
+            int idx = h * head_dim + 2 * pair;
 
-        ASSERT_NEAR(q[i], expected_real - expected_imag, 1e-5);
-        ASSERT_NEAR(k[i], expected_real - expected_imag, 1e-5);
+            // Rotating (1, 1) by val gives (c - s, s + c)
+            ASSERT_NEAR(q[idx], c - s, 1e-5);
+            ASSERT_NEAR(q[idx + 1], s + c, 1e-5);
+            ASSERT_NEAR(k[idx], c - s, 1e-5);
+            ASSERT_NEAR(k[idx + 1], s + c, 1e-5);
+        }
     }
+
+    // Lowest frequency in a head is 10000^(-(head_dim-2)/head_dim)
+    float lowest = 1.0f / powf(10000.0f, (float)(head_dim - 2) / (float)head_dim);
+    ASSERT_NEAR(q[head_dim - 2], cosf(pos * lowest) - sinf(pos * lowest), 1e-6);
 
     free(q);
     free(k);

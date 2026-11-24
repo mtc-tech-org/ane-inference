@@ -130,8 +130,9 @@ static void apply_rope(float *q, float *k, int pos, int dim, int head_dim, int n
     for (int h = 0; h < n_heads; h++) {
         for (int i = 0; i < head_dim; i += 2) {
             int head_offset = h * head_dim;
-            // Fixed: Use (2*i)/head_dim for correct frequency calculation
-            float freq = 1.0f / powf(10000.0f, (float)(2 * i) / (float)head_dim);
+            // i already steps by 2, so i/head_dim is the standard 2k/head_dim
+            // exponent for pair k (matches llama2.c)
+            float freq = 1.0f / powf(10000.0f, (float)i / (float)head_dim);
             float val = pos * freq;
             float fcr = cosf(val);
             float fci = sinf(val);

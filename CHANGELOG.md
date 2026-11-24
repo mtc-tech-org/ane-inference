@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Numerical stability tests
   - Multi-layer independence tests
 - 📐 **RoPE Implementation** - Rotary Position Embeddings
-  - Correct frequency calculation: `(2*i)/head_dim`
+  - Frequency for pair `k` is `10000^(-2k/head_dim)`, matching llama2.c
   - Applied to Query and Key tensors before caching
 - 🛡️ **Error Handling** - Production-ready safety
   - Bounds checking on cache access
@@ -45,9 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Roadmap updated
 
 ### Fixed
-- 🐛 **RoPE Frequency Bug** - Fixed mathematical error
-  - Changed from `i/head_dim` to `(2*i)/head_dim`
-  - Prevents model quality degradation
+- 🐛 **RoPE Frequency Bug** - Frequencies were doubled
+  - The loop index already steps by 2, so the exponent is `i/head_dim`, not `(2*i)/head_dim`
+  - The earlier `(2*i)/head_dim` "fix" caused repetitive, degraded output
+  - RoPE frequency test now checks a non-zero position
 - 🐛 **Buffer Overflow Protection** - Added bounds checking
   - Validates `pos` is in range `[0, seq_len)`
   - Prevents crashes and memory corruption
